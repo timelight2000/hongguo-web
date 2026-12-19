@@ -100,12 +100,15 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 section("vendor 文件与导出白名单");
 
-// 基线 = 166b6c9 引入的签名取址版 vendor（有意替换，行为由下方导出白名单与各段自测验证）
-const VENDOR_BYTES = 91652;
-const VENDOR_SHA12 = "fe80bfa8b73b";
+// 基线 = 166b6c9 引入的签名取址版 vendor（有意替换，行为由下方导出白名单与各段自测验证）。
+// 指纹比较前先归一化换行：仓库以 LF 存储（90381 字节），Windows core.autocrlf 检出成
+// CRLF（91652 字节）——不归一化则同一提交在本机/CI 各挂各的。
+const VENDOR_BYTES = 90381;
+const VENDOR_SHA12 = "9844605186d7";
 const raw = fs.readFileSync(path.join(HERE, "vendor", "hongguo.cjs"));
-eq(raw.length, VENDOR_BYTES, "vendor 文件字节数未变");
-eq(crypto.createHash("sha256").update(raw).digest("hex").slice(0, 12), VENDOR_SHA12, "vendor 文件 sha256 前缀未变");
+const rawNorm = Buffer.from(raw.toString("latin1").replace(/\r\n/g, "\n"), "latin1");
+eq(rawNorm.length, VENDOR_BYTES, "vendor 文件字节数未变");
+eq(crypto.createHash("sha256").update(rawNorm).digest("hex").slice(0, 12), VENDOR_SHA12, "vendor 文件 sha256 前缀未变");
 
 const EXPECTED_EXPORTS = [
   "categoryPage",
