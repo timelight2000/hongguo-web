@@ -104,8 +104,11 @@ jobs:
 
       # tag 构建额外产出「轻量热更新补丁」：web/ 与 server/ 运行文件的 tar.gz + 清单，
       # 客户端在「系统设置 → 轻量热更新」里检查、下载、校验并应用。edge 构建不发补丁。
+      # 自用 fork（timelight2000）无原作者的 OTA_SIGNING_KEY secret，且客户端校验公钥
+      # 对应原作者密钥——fork 签不出客户端能接受的补丁，跳过这两步（镜像发布不受影响）。
       - name: Build update patch
         if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
         id: patch
         env:
           OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
@@ -116,7 +119,8 @@ jobs:
           node scripts/make-update-manifest.mjs --version "${version}" --out dist
 
       - name: Publish update assets to release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && steps.patch.outcome == 'success'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
