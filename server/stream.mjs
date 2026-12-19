@@ -194,13 +194,21 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
       // 首块已经取到并校验过，这里才写头：解密失败时还能回错误码，而不是发出半截响应
       res.writeHead(req.headers.range ? 206 : 200, headers);
 
+      // drain 宽限要区分两种「不读」：
+      // ① 真播放器——本地缓冲填满（浏览器/MediaPlayer 预缓冲）后会长时间停读，期间 write 一直
+      //    返回 false 且 drain 不触发；掐断它=客户端缓冲耗尽后卡死（2.1.25 线上反馈的「播放中
+      //    停止且无法继续」的服务端诱因之一）。对消费过数据的客户端放宽到 120s。
+      // ② 只连不读的死连接（攻击/挂起客户端）——从未消费过数据，维持 30s 掐断以释放并发槽位（review S8）。
+      let sentBytes = 0;
+      let everDrained = false;
+      const t0 = Date.now();
       for (let offset = start; offset <= end && !res.destroyed; offset += CHUNK) {
         const chunk = offset === start
           ? first
           : await withTimeout(stream.chunk(offset, Math.min(offset + CHUNK - 1, end)), 20000, "视频分块读取超时");
         if (res.destroyed) break;
+        sentBytes += chunk.length;
         if (!res.write(chunk)) {
-          // 只连不读的客户端永远不会 drain：等太久就主动断开，否则并发槽位被永久占住（review S8）。
           const drained = await new Promise((resolve) => {
             let timer = null;
             const finish = (ok) => {
@@ -209,12 +217,13 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
               res.off("close", onClose);
               resolve(ok);
             };
-            const onDrain = () => finish(true);
+            const onDrain = () => { everDrained = true; finish(true); };
             const onClose = () => finish(false);
             timer = setTimeout(() => {
+              console.log(JSON.stringify({ event: "stream_drain_killed", epId, quality: wanted, bytes: sentBytes, ms: Date.now() - t0 }));
               finish(false);
               res.destroy();
-            }, 30000);
+            }, everDrained ? 120000 : 30000);
             if (timer.unref) timer.unref();
             res.once("drain", onDrain);
             res.once("close", onClose);

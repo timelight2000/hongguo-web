@@ -20,6 +20,11 @@
     loadingMore: false, autoNextLatch: false, aggregate: false, aggGroups: [],
     // 自动连播：开关（本地持久化）、假结束恢复一次性标志、最后稳定播放位置
     autoNext: true, falseEndRecovered: false, lastPos: 0,
+    // 静默卡死看门狗：lastMovePos/lastMoveAt = 位置数值真正前进过的最后位置与时间
+    //（卡死期间 timeupdate 仍会周期性触发但数值不变，不能以事件到达为「在动」）；
+    // stallRecoveries = 本集已自动恢复次数（上限 2），stallGaveUp = 恢复失败已提示，不再重复；
+    // hlsUrl = 当前 HLS 清单地址（看门狗重建 hls.js 时用）。
+    lastMovePos: 0, lastMoveAt: 0, stallRecoveries: 0, stallGaveUp: false, hlsUrl: '',
     // 播放线路：directMode=直连优先（第三方源直连源站，失败自动回退代理）；directFallback=当前直连的代理兜底信息
     directMode: true, directFallback: null,
     fallback: null, fallbackLoading: false,
@@ -3476,6 +3481,11 @@
     state.hlsMode = false;
     state.hlsLive = false;
     state.busyRetries = 0;
+    // 静默卡死看门狗归零：上一集的卡死计时/恢复次数不能带到新一集
+    state.lastMovePos = 0;
+    state.lastMoveAt = Date.now();
+    state.stallRecoveries = 0;
+    state.stallGaveUp = false;
     state.switchAt = Date.now();
     state.switchRetried = false;
     state.switching = false;
@@ -3526,6 +3536,8 @@
     state.hlsMode = state.playKind === 'hls' || !!(chosenOpt0 && chosenOpt0.hls);
     if (state.hlsMode && chosenOpt0 && chosenOpt0.url) url = chosenOpt0.url;
     url = authUrl(url);
+    // 留存当前 HLS 地址：静默卡死看门狗重建 hls.js 时用它重拉清单（非 HLS 置空）
+    state.hlsUrl = state.hlsMode ? url : '';
     updateResBadge();
     updateQualityBtn();
     destroyHls();
@@ -3713,6 +3725,71 @@
     playEpisode(state.line, state.epIdx, pos, true, true);
   }
 
+  // ---- 静默卡死看门狗（修「播一会就停住、点播放没反应、只能切下一集」）----
+  // 流在播放中静默死亡（上游断连、WebView 网络栈挂起、连接中途被掐）时，浏览器常常
+  // 既不抛 error 也不抛 ended：元素并不处于 paused 态，播放器中间的「播放」按钮点下去
+  // 是空操作（所以用户觉得按钮没反应）；而 seek 仍能动、画面能跟随，说明解码链还活着，
+  // 死的只是数据通道。error 三级阶梯与假结束恢复都接不住这种状态，waiting/stalled 只会
+  // 挂一个永远转的「正在缓冲…」。
+  // 这里补上：处于「播放中且不在 seek」而位置数值 10 秒没前进 = 判定静默卡死，
+  // 从当前位置重建流。每集最多自动恢复 2 次，仍失败就停手并给出错误提示（附重试按钮）。
+  var STALL_LIMIT_MS = 10000;
+  function checkStall() {
+    if ($('player').classList.contains('hidden')) return;
+    if (state.switching || state.epSwitching) return;
+    var v = $('video'); if (!v) return;
+    if (v.paused || v.seeking || v.ended) return;
+    if (document.visibilityState && document.visibilityState !== 'visible') return;
+    // 起播/切档阶段的卡顿由 armPlayWatchdog 与 error 阶梯负责，这里不插手：
+    // 只把「已经出过画面、缓冲确有数据」之后的停滞当卡死。
+    if (v.readyState < 2 || v.videoWidth === 0) return;
+    // 临近片尾（2 秒内）是自动连播的判定窗口，交给 timeupdate 片尾分支
+    if (isFinite(v.duration) && v.duration > 0 && v.duration - v.currentTime <= 2) return;
+    if (Date.now() - (state.lastMoveAt || 0) < STALL_LIMIT_MS) return;
+    recoverFromStall(v);
+  }
+
+  function recoverFromStall(v) {
+    if (state.stallGaveUp) return;
+    if (state.stallRecoveries >= 2) {
+      state.stallGaveUp = true;
+      showPlayerError('播放中断，自动恢复也没成功，可切换数据源、换一集或点「重试」。');
+      return;
+    }
+    state.stallRecoveries += 1;
+    // 先复位卡死计时：重取地址、重解首帧是正常耗时，不能让检查在恢复过程中再次触发
+    state.lastMoveAt = Date.now();
+    state.lastMovePos = 0;
+    state.buffering = true;
+    showPlayerLoading('播放中断，正在恢复…');
+    var pos = Math.floor(v.currentTime || 0);
+    if (state.hlsMode && state.hlsUrl) {
+      // HLS：旧 hls.js 实例可能停在连 error 都不报的状态，直接销毁重建、重拉清单。
+      // 续播点必须带集标识（新版 loadedmetadata 只认 pendingSeekEp 匹配的 seek），否则不落地。
+      hidePlayerError();
+      state.pendingSeek = pos > 3 ? pos : 0;
+      state.pendingSeekEp = epSeekKey();
+      state.mediaReadyEp = '';
+      state.silentSeek = state.pendingSeek > 3;
+      destroyHls();
+      attachHls(state.hlsUrl);
+      try {
+        var pr = v.play();
+        if (pr && pr.catch) pr.catch(function (err) {
+          if (err && err.name === 'NotAllowedError' && !v.muted) {
+            v.muted = true;
+            var r2 = v.play();
+            if (r2 && r2.catch) r2.catch(function () {});
+          }
+        });
+      } catch (e) {}
+      return;
+    }
+    // native 直链/代理：同地址带防缓存参数重取，从当前位置续播（复用 error 阶梯第一级，
+    // 其内部已处理 pendingSeek 的集标识与「元数据未就绪时不取旧位置」）
+    replaySameSource('播放中断');
+  }
+
   // 片尾自动连播：ended 事件在某些浏览器/HLS 场景不稳定，timeupdate 临近片尾作为兜底。
   function scheduleAutoNext() {
     if (state.epSwitching) return;   // 正在切集：旧 video 的片尾事件不能重复触发下一集
@@ -3762,7 +3839,15 @@
     try { v.load(); } catch (e) {}
     v.src = src + (src.indexOf('?') === -1 ? '?' : '&') + '_r=' + Date.now();
     var pr = v.play();
-    if (pr && pr.catch) pr.catch(function () {});
+    if (pr && pr.catch) pr.catch(function (err) {
+      if (!err) return;
+      // 无用户手势的恢复路径（静默卡死看门狗）可能被自动播放策略拦截：静音重试一次，不再静默吞掉
+      if (err.name === 'NotAllowedError' && !v.muted) {
+        v.muted = true;
+        var r2 = v.play();
+        if (r2 && r2.catch) r2.catch(function () {});
+      }
+    });
     toast(label + '，正在同档重试…');
     return true;
   }
@@ -4135,6 +4220,12 @@
     v.addEventListener('timeupdate', function () {
       // 记录最后稳定位置：假结束时用它续播，避免从头再来
       if (!v.seeking && v.currentTime > 0) state.lastPos = v.currentTime;
+      // 静默卡死看门狗：只有位置数值真正前进才算「在动」。
+      // 缓冲等待中 timeupdate 仍会周期性触发但数值不变，若以事件到达为重置条件，看门狗永远不会触发。
+      if (!v.seeking && !v.paused && v.currentTime > (state.lastMovePos || 0)) {
+        state.lastMovePos = v.currentTime;
+        state.lastMoveAt = Date.now();
+      }
       if (!state.histKey) return;
       var now = Date.now();
       if (now - state.lastSave < 5000) return;
@@ -4243,6 +4334,8 @@
       if (v.paused) showPlayerUi(true);
     });
     v.addEventListener('volumechange', syncVolumeUi);
+    // 静默卡死看门狗：每 2 秒查一次（播放器未打开 / 页面在后台 / 已暂停时函数内部即刻返回，开销可忽略）
+    setInterval(checkStall, 2000);
     bindPlayerChrome();
   }
 
