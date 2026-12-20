@@ -2645,6 +2645,14 @@
           ok = !!(probe.canPlayType && HEVC_CODECS.some(function (c) { return probe.canPlayType(c) === 'probably'; }));
         } catch (e) { ok = false; }
       }
+      if (!ok && /android/i.test(navigator.userAgent)) {
+        // Android 上这两个 API 对 HEVC 长期误报 false：CDD 强制 Android 5.0+ 内置 HEVC
+        // 硬解（MediaCodec），而本网页起播走原生 <video src>（不走 MSE），硬解即可播——
+        // 同机浏览器能播、WebView 里档位却被全置灰的实锤案例（0.19.4 修）。
+        // 乐观放行；万一真解不了，由播放失败的既有兜底接住（autoFallbackOnce 自动降档，
+        // 「有音无画」同样触发，最多降 3 档到 360P 兼容线路）。
+        ok = true;
+      }
     }
     state.hevcCap = ok;
     return ok;
