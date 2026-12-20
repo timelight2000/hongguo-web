@@ -97,8 +97,19 @@ export async function stopAllTranscode() {
   return shutdownTranscode();
 }
 
+// 全局总闸：HONGGUO_TRANSCODE=0 关闭全部服务端转码（VVC→H.264、HEVC→H.264），默认开启。
+// 弱 CPU NAS（如 J1800）软件解 VVC 实时转码跟不上，必须整体关掉；关掉后：
+// - VVC 档不再出现在清晰度菜单（catalog 按 transcodeAvailable() 过滤）
+// - /api/tc 一律拒绝（hls-tc 守卫）
+// - HEVC 档保持直连（由设备硬解，不占 NAS）
+// HONGGUO_HEVC_TRANSCODE 是子开关：总闸开着时仍可只关 HEVC 转码、保留 VVC 转码。
+export function transcodeGloballyEnabled() {
+  return String(process.env.HONGGUO_TRANSCODE || "1") !== "0";
+}
+
 // ffmpeg 是否存在：可用结果长期缓存；不可用时 60 秒后重探，避免运行期装上 ffmpeg 也永远被判无转码。
 export function transcodeAvailable() {
+  if (!transcodeGloballyEnabled()) return false;
   if (availability === true) return true;
   if (availability === false && Date.now() - availabilityAt < AVAILABILITY_RETRY_MS) return false;
   try {

@@ -405,7 +405,7 @@ function checkParams(req, quality, transcodeReady = false) {
   if (!(transcodeReady === true || transcodeAvailable())) {
     throw fail(
       "CODEC_UNSUPPORTED",
-      "该档位是 H.266/VVC 编码，浏览器无法解码，且服务端未安装 ffmpeg（设置 FFMPEG_PATH 后可用转码播放）"
+      "该档位是 H.266/VVC 编码，浏览器无法解码，且服务端转码不可用（未安装 ffmpeg，或 HONGGUO_TRANSCODE=0 已整体关闭转码）"
     );
   }
   if (!["GET", "HEAD"].includes(req.method)) throw fail("BAD_METHOD", "只支持 GET / HEAD");
