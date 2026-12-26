@@ -189,8 +189,10 @@ function sendLoginPage(req, res, url) {
 // 源导入会把脚本送进子进程执行，等价于「谁能调谁就能跑代码」。管理写不能仅凭"
 // 来自回环/私网”放行：来源 IP 可被同网主机、反向代理配置或 XFF 伪造；默认无 TOKEN
 // 安装只提供浏览/播放等普通操作，管理写一律要求访问口令。这里列出必须受口令保护的范围，
-// 防止以后新增管理接口忘加认证。POST /api/sources/active 仅切换当前源，不是管理写。
-const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/, /^\/api\/prewarm$/, /^\/api\/update(?:\/(?:apply|upload|rollback|factory-reset|settings))?$/, /^\/api\/downloads(?:\/|$)/];
+// 防止以后新增管理接口忘加认证。POST /api/sources/active 仅切换当前源，不是管理写；
+// POST /api/prewarm 只是把下一集加入单并发预热队列（受队列/缓存上限/上游熔断约束），
+// 与播放本身消耗等价，不是管理写——放进白名单会让前端预取在无 TOKEN 自用部署里永远 403。
+const ADMIN_WRITE = [/^\/api\/sources(?!\/active$)(?:\/|$)/, /^\/api\/cache\/clear$/, /^\/api\/alerts\/check$/, /^\/api\/update(?:\/(?:apply|upload|rollback|factory-reset|settings))?$/, /^\/api\/downloads(?:\/|$)/];
 
 function isAdminWrite(pathname) {
   return ADMIN_WRITE.some((pattern) => pattern.test(pathname));

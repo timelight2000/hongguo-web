@@ -31,11 +31,82 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
   const warnLog = createLogThrottle({ intervalMs: 30000, logger: (line) => log(line) });
   // 取址结果（含首块解密所需的 key/prepared）按 epId+档位复用：一集被多人同时点开时，
   // 只有第一个请求去打上游取址，其余共享同一个 Promise / 同一条上游流，不再各自触发一次风控。
+  // 解析成功后短时间内（RECENT_TTL_MS）也继续复用：播放器预取/重连/拖动会多次请求同一集，
+  // 缓存尚未落盘时这里能省掉重复取址，避免偶发上游超时/限流把同一集连续打成 503。
+  // 每次 chunk 成功会续期，正在播放的集不会被中途淘汰。
+  const RECENT_TTL_MS = 10 * 60 * 1000;
+  const RECENT_MAX = 32;
   const inflight = new Map();
+  const recent = new Map();
+
+  function recentKey(epId, wanted) {
+    return epId + "|" + wanted;
+  }
+  function forgetRecent(key) {
+    recent.delete(key);
+  }
+  function forgetEpisode(epId) {
+    const prefix = epId + "|";
+    for (const key of Array.from(recent.keys())) {
+      if (key.startsWith(prefix)) recent.delete(key);
+    }
+  }
+  function recentStream(epId, wanted) {
+    const key = recentKey(epId, wanted);
+    const hit = recent.get(key);
+    if (!hit) return null;
+    if (Date.now() - hit.at >= RECENT_TTL_MS) {
+      recent.delete(key);
+      return null;
+    }
+    // 触碰 LRU：活跃条目留在队尾。
+    recent.delete(key);
+    recent.set(key, hit);
+    return hit.stream;
+  }
+  function rememberStream(key, stream) {
+    if (!stream || typeof stream.chunk !== "function") return stream;
+    const chunk = stream.chunk.bind(stream);
+    let tracked = null;
+    const touch = () => {
+      const hit = recent.get(key);
+      if (!hit || hit.stream !== tracked) return;
+      hit.at = Date.now();
+      recent.delete(key);
+      recent.set(key, hit);
+    };
+    // chunk 失败（CDN 地址过期/上游断连）时忘掉这份解析结果，下一次请求重新取址。
+    tracked = {
+      ...stream,
+      chunk: async (start, end) => {
+        try {
+          const data = await chunk(start, end);
+          touch();
+          return data;
+        } catch (error) {
+          const hit = recent.get(key);
+          if (hit && hit.stream === tracked) recent.delete(key);
+          throw error;
+        }
+      },
+    };
+    recent.delete(key);
+    recent.set(key, { stream: tracked, at: Date.now() });
+    while (recent.size > RECENT_MAX) {
+      recent.delete(recent.keys().next().value);
+    }
+    return tracked;
+  }
 
   function streamFor(epId, wanted, fresh) {
-    const key = epId + "|" + wanted + (fresh ? "|fresh" : "");
-    const running = inflight.get(key);
+    const key = recentKey(epId, wanted);
+    if (fresh) forgetRecent(key);
+    else {
+      const cached = recentStream(epId, wanted);
+      if (cached) return Promise.resolve(cached);
+    }
+    const flightKey = key + (fresh ? "|fresh" : "");
+    const running = inflight.get(flightKey);
     if (running) {
       DEDUPE.shared += 1;
       return running;
@@ -45,10 +116,10 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
       provider.stream(epId, fresh ? { quality: wanted, fresh: true } : { quality: wanted }),
       30000,
       "视频流初始化超时"
-    ).finally(() => {
-      if (inflight.get(key) === task) inflight.delete(key);
+    ).then((stream) => rememberStream(key, stream)).finally(() => {
+      if (inflight.get(flightKey) === task) inflight.delete(flightKey);
     });
-    inflight.set(key, task);
+    inflight.set(flightKey, task);
     return task;
   }
 
@@ -95,24 +166,23 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
       });
       return res.end();
     }
-    // auto/compat 由服务端选档，不会挑 VVC；显式点档位时才需要这层拦截。
-    if (!allowVvc && wanted !== "auto" && wanted !== "compat") {
-      const codec = await codecOfTier(epId, wanted);
-      if (codec === "vvc") {
-        throw fail(
-          "CODEC_UNSUPPORTED",
-          "该清晰度是 H.266/VVC 编码，浏览器无法解码；需要直取请加 vvc=1"
-        );
-      }
-    }
     if (active >= limit) throw fail("BUSY", "同时播放数已达上限（" + limit + "），请稍后重试");
 
     active++;
     try {
       // 解密缓存命中：文件已经是完整 MP4，直接按 Range 从磁盘吐，不再逐块解密/打上游。
+      // 放在 VVC 编码校验之前：缓存来自起播时校验过的可播流，命中时不必再向上游查档位编码，
+      // 上游限流/超时期间同集重连也能毫秒级从本地恢复。
       if (cache) {
         const cached = await cache.open(epId, wanted).catch(() => null);
         if (cached && cached.total > 0) {
+          // 预热可能由显式档位写入 VVC 缓存实体；命中缓存也不能绕过 VVC 拦截。
+          if (!allowVvc && wanted !== "auto" && wanted !== "compat" && String(cached.codec || "").toLowerCase() === "vvc") {
+            throw fail(
+              "CODEC_UNSUPPORTED",
+              "该清晰度是 H.266/VVC 编码，浏览器无法解码；需要直取请加 vvc=1"
+            );
+          }
           const range = byteRange(req.headers.range, cached.total);
           if (!range) {
             res.writeHead(416, { "content-range": "bytes */" + cached.total });
@@ -139,6 +209,17 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
         }
       }
 
+      // auto/compat 由服务端选档，不会挑 VVC；显式点档位时才需要这层拦截。
+      if (!allowVvc && wanted !== "auto" && wanted !== "compat") {
+        const codec = await codecOfTier(epId, wanted);
+        if (codec === "vvc") {
+          throw fail(
+            "CODEC_UNSUPPORTED",
+            "该清晰度是 H.266/VVC 编码，浏览器无法解码；需要直取请加 vvc=1"
+          );
+        }
+      }
+
       let attempt = await resolveOnce(epId, wanted, req.headers.range, false);
       if (!attempt.range) {
         res.writeHead(416, { "content-range": "bytes */" + attempt.stream.total });
@@ -162,6 +243,7 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
           });
           headRetried = true;
           if (typeof provider.invalidate === "function") provider.invalidate(epId);
+          forgetEpisode(epId);
           attempt = await resolveOnce(epId, wanted, req.headers.range, true);
           if (!attempt.range) {
             res.writeHead(416, { "content-range": "bytes */" + attempt.stream.total });

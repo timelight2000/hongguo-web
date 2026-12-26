@@ -18,6 +18,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { Readable, Writable } from "node:stream";
 
 import { provider, vendor, assertCencSupported } from "./provider.mjs";
 import { createCardMetaStore, mergeCardMetadata, normalizeCoverUrl } from "./card-meta.mjs";
@@ -42,6 +43,7 @@ import { createOfficial, officialFetchPlan } from "./official.mjs";
 import { createLogThrottle } from "./log-throttle.mjs";
 import { createUpstreamGuard, isRejectStatus, upstreamCooldown } from "./upstream-guard.mjs";
 import { createEpisodeCache } from "./episode-cache.mjs";
+import { createStreamHandler } from "./stream.mjs";
 import { createDownloads } from "./downloads.mjs";
 import { createServer } from "./http.mjs";
 import {
@@ -831,6 +833,170 @@ section("episode-cache（解密后落盘 + Range）");
     eq(cache.stats().entries, 0, "clear 后条目归零");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+section("stream（同集重连复用 / 缓存优先于编码查询）");
+
+{
+  const body = Buffer.alloc(64);
+  for (let i = 0; i < body.length; i += 1) body[i] = i;
+  const makeRes = () => {
+    const state = { status: 0, headers: null, chunks: [], ended: false };
+    const res = new Writable({
+      write(chunk, _enc, cb) {
+        state.chunks.push(Buffer.from(chunk));
+        cb();
+      },
+    });
+    res.writeHead = (status, headers) => {
+      state.status = status;
+      state.headers = headers || {};
+    };
+    res.on("finish", () => {
+      state.ended = true;
+    });
+    return { res, state };
+  };
+  const reqFor = (range) => ({ method: "GET", headers: { range } });
+  const serveOne = async (serve, res, state, range) => {
+    const done = new Promise((resolve) => res.once("finish", resolve));
+    await serve(reqFor(range), res, "930001", "compat");
+    await done;
+  };
+
+  let streamCalls = 0;
+  let chunkCalls = 0;
+  const provider = {
+    async stream() {
+      streamCalls += 1;
+      return {
+        total: body.length,
+        quality: "compat",
+        codec: "h264",
+        async chunk(start, end) {
+          chunkCalls += 1;
+          return body.subarray(start, end + 1);
+        },
+      };
+    },
+    async quality() {
+      throw new Error("quality 不应被调用");
+    },
+  };
+  const serve = createStreamHandler({ provider, cache: null, log: () => {} });
+  {
+    const { res, state } = makeRes();
+    await serveOne(serve, res, state, "bytes=16-31");
+    eq(state.status, 206, "最近流：首次 Range 返回 206");
+    eq(Buffer.concat(state.chunks).equals(body.subarray(16, 32)), true, "最近流：首次数据一致");
+  }
+  {
+    const { res, state } = makeRes();
+    await serveOne(serve, res, state, "bytes=32-47");
+    eq(state.status, 206, "最近流：重连 Range 返回 206");
+    eq(Buffer.concat(state.chunks).equals(body.subarray(32, 48)), true, "最近流：重连数据一致");
+  }
+  eq(streamCalls, 1, "同一集同档重连复用最近流对象，不再二次取址");
+  eq(chunkCalls, 2, "复用流对象后仍按 Range 分块读取");
+
+  {
+    let calls = 0;
+    let fail = false;
+    const flaky = {
+      async stream() {
+        calls += 1;
+        return {
+          total: body.length,
+          quality: "compat",
+          codec: "h264",
+          async chunk(start, end) {
+            if (fail) throw new Error("chunk boom");
+            return body.subarray(start, end + 1);
+          },
+        };
+      },
+      async quality() {
+        throw new Error("quality 不应被调用");
+      },
+    };
+    const serveFlaky = createStreamHandler({ provider: flaky, cache: null, log: () => {} });
+    {
+      const { res, state } = makeRes();
+      await serveOne(serveFlaky, res, state, "bytes=16-31");
+      eq(state.status, 206, "最近流：正常首读成功");
+    }
+    fail = true;
+    {
+      const { res } = makeRes();
+      let error = null;
+      try {
+        await serveFlaky(reqFor("bytes=32-47"), res, "930001", "compat");
+      } catch (caught) {
+        error = caught;
+      }
+      ok(error && /chunk boom/.test(error.message), "最近流：分块失败会向上抛错");
+    }
+    fail = false;
+    {
+      const { res, state } = makeRes();
+      await serveOne(serveFlaky, res, state, "bytes=48-63");
+      eq(state.status, 206, "最近流：分块失败后下次请求重新取址并恢复");
+    }
+    eq(calls, 2, "最近流：chunk 失败后作废旧流，下一次重新请求 provider.stream");
+  }
+
+  {
+    let qualityCalls = 0;
+    let streamCallsCache = 0;
+    let cachedCodec = "h264";
+    const cache = {
+      async open() {
+        return {
+          total: body.length,
+          quality: "1080p",
+          codec: cachedCodec,
+          createReadStream(start, end) {
+            return Readable.from([body.subarray(start, end + 1)]);
+          },
+        };
+      },
+    };
+    const providerCache = {
+      async quality() {
+        qualityCalls += 1;
+        return { tiers: [] };
+      },
+      async stream() {
+        streamCallsCache += 1;
+        throw new Error("stream 不应被调用");
+      },
+    };
+    const serveCache = createStreamHandler({ provider: providerCache, cache, log: () => {} });
+    {
+      const { res, state } = makeRes();
+      const done = new Promise((resolve) => res.once("finish", resolve));
+      await serveCache(reqFor("bytes=8-15"), res, "930001", "1080p");
+      await done;
+      eq(state.status, 206, "缓存命中：显式档位直接按 Range 返回 206");
+      eq(state.headers["x-episode-cache"], "hit", "缓存命中：带 x-episode-cache: hit");
+      eq(Buffer.concat(state.chunks).equals(body.subarray(8, 16)), true, "缓存命中：数据一致");
+    }
+    eq(qualityCalls, 0, "缓存命中不再向上游查档位编码（上游限流期间也能恢复）");
+    eq(streamCallsCache, 0, "缓存命中不再请求 provider.stream");
+    cachedCodec = "vvc";
+    {
+      const { res, state } = makeRes();
+      let error = null;
+      try {
+        await serveCache(reqFor("bytes=0-7"), res, "930001", "1080p");
+      } catch (caught) {
+        error = caught;
+      }
+      eq(error && error.code, "CODEC_UNSUPPORTED", "缓存命中：VVC 缓存实体仍被 415 拦截，不绕过编码守卫");
+      eq(state.status, 0, "缓存命中：VVC 拦截发生在写响应头之前");
+    }
+    eq(qualityCalls, 0, "缓存命中：VVC 判定读取缓存登记编码，不打上游 quality");
   }
 }
 
@@ -1906,6 +2072,52 @@ section("访问口令保护整站（issue #19）");
   }
 }
 
+{
+  // 无 TOKEN 自用部署：/api/prewarm 与播放同属普通操作，不能被当成管理写永远 403；
+  // 真正的管理写（如 /api/cache/clear）仍必须受口令保护。
+  const prevCache = process.env.EPISODE_CACHE;
+  process.env.EPISODE_CACHE = "0";
+  let openServer;
+  try {
+    openServer = createServer({
+      provider: { metrics: () => ({}) },
+      sources: {
+        activeId: "builtin",
+        get: (id) => (String(id) === "builtin" ? { id: "builtin", type: "builtin" } : null),
+        list: () => ({ sources: [{ id: "builtin" }] }),
+      },
+      catalog: {},
+      webDir: path.join(HERE, "..", "web"),
+      version: "0.0.0",
+    });
+  } finally {
+    if (prevCache === undefined) delete process.env.EPISODE_CACHE;
+    else process.env.EPISODE_CACHE = prevCache;
+  }
+  await new Promise((resolve) => openServer.listen(0, "127.0.0.1", resolve));
+  const base = "http://127.0.0.1:" + openServer.address().port;
+  try {
+    const prewarm = await fetch(base + "/api/prewarm", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ source: "builtin", id: "123456", quality: "auto" }),
+    });
+    const prewarmBody = await prewarm.json();
+    eq(prewarm.status, 202, "无口令部署：POST /api/prewarm 返回 202 而不是 403");
+    eq(prewarmBody.ok, true, "无口令部署：prewarm 被正常受理");
+    eq(prewarmBody.busy, true, "无口令部署：缓存关闭时 prewarm 回 busy 而非 PROTECTED");
+    const blocked = await fetch(base + "/api/cache/clear", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    const blockedBody = await blocked.json();
+    eq(blocked.status, 403, "无口令部署：管理写 /api/cache/clear 仍被拒绝");
+    eq(blockedBody.code, "PROTECTED", "无口令部署：管理写回 PROTECTED");
+  } finally {
+    await new Promise((resolve) => openServer.close(resolve));
+  }
+}
 
 section("账号自助删除（issue #35）");
 
