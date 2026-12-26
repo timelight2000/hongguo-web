@@ -2710,25 +2710,56 @@
     }
     if (codec === 'hevc') {
       if (transcoded) return { dead: false, badge: '服务端转码', title: '该档位由服务端转码为 H.264 后播放' };
-      if (!hevcSupported()) return { dead: true, badge: 'HEVC·本机不支持', title: '本机浏览器不支持 HEVC(hvc1) 解码，该档位无法播放' };
+      if (!hevcSupported()) {
+        return {
+          dead: true,
+          badge: 'HEVC·本机不支持',
+          title: '本机浏览器不支持 HEVC(hvc1) 解码，该档位无法播放；Windows 可改用 Chrome 或安装系统 HEVC 解码扩展'
+        };
+      }
       return { dead: false, badge: '', title: '' };
     }
     return { dead: false, badge: '', title: '' };
   }
-  // 默认起播档位：高清优先——始终选「自动（最高）」，不按设备/网络自动降分辨率。
-  // 只有最高档本机确实解不了时，才退到本机可播的最高档；360P 兼容永远只做最后兜底。
+  // 默认档位自适应：按设备能力限制默认起播的最高分辨率，避免手机/弱机一上来就拉最重的 1080P
+  // （服务器 CPU 弱、带宽有限，默认低一档能明显减轻压力）。返回 0 表示不限制；用户手动选过的
+  // 档位不受此限制。
+  function preferredMaxHeight() {
+    try {
+      var ua = navigator.userAgent || '';
+      var mobile = false;
+      try { mobile = !!(window.matchMedia && window.matchMedia('(max-width: 680px)').matches); } catch (e) {}
+      if (!mobile) mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+      var conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+      var slowNet = !!(conn && (conn.saveData || /(^|-)2g$|(^|-)3g$/.test(String(conn.effectiveType || ''))));
+      var cores = Number(navigator.hardwareConcurrency) || 4;
+      if (mobile) return slowNet ? 480 : 720;
+      if (cores <= 4) return slowNet ? 480 : 540;
+      if (slowNet) return 540;
+      return 0;
+    } catch (e) { return 0; }
+  }
+  // 默认起播档位：高清优先，但受 preferredMaxHeight() 限制（手机默认 720P、弱机 540P）。
+  // 在可播档位里取不超过上限的最高档；没有低档可选（例如该集低清档全是 VVC 被移除）时
+  // 才回到「自动（最高）」，360P 兼容永远只做最后兜底。
   function defaultPlayableOption() {
     var opts = (state.qualityOptions || []).filter(function (o) { return o.url && !qualityGate(o).dead; });
     if (!opts.length) return null;
+    var cap = preferredMaxHeight();
     var auto = opts.filter(function (o) { return o.key === 'auto'; })[0];
-    if (auto) return auto;
+    if (auto && (!cap || (auto.height || 0) <= cap)) return auto;
     var cmp = function (a, b) {
       var ha = a.height || 0, hb = b.height || 0;
       if (hb !== ha) return hb - ha;
       if (!!a.transcode !== !!b.transcode) return a.transcode ? 1 : -1;
       return 0;
     };
-    // 没有「自动」档时取可播档里分辨率最高的；同分辨率优先不转码（省 CPU、可拖动）。
+    // 限高：在可播档里挑不超过上限的最高档；同分辨率优先不转码（省 CPU、可拖动）。
+    var capped = opts.filter(function (o) {
+      return o.key !== 'auto' && o.key !== 'compat' && (!cap || (o.height || 0) <= cap);
+    }).sort(cmp);
+    if (capped.length) return capped[0];
+    if (auto) return auto;
     var ranked = opts.filter(function (o) { return o.key !== 'compat'; }).sort(cmp);
     if (ranked.length) return ranked[0];
     return opts.filter(function (o) { return o.key === 'compat'; })[0] || opts[0];
@@ -2826,7 +2857,7 @@
       if (!hasRealTiers()) return;
       // 只在「低清兜底档」或「起播时还没有真实档位的自动档」上升级，避免在已能播的高档之间来回切。
       if (state.qualityKey && state.qualityKey !== 'compat' && (state.qualityKey !== 'auto' || hadTiers)) return;
-      // 目标档：默认就是最高档（1080P），后台补档也只往上补，不按设备降分辨率。
+      // 目标档：同样走设备自适应默认档（手机 720P / 弱机 540P），避免后台补档又把手机升回 1080P。
       var best = startPlayableOption();
       if (!best || !best.url || best.key === 'compat') return;
       if (state.failedKeys[best.key]) return;
@@ -3510,8 +3541,8 @@
         state.hevcFallback = wantOpt.key === 'compat';
         state.qUserChose = true;   // 是用户当初手选/分享链接带过来的档位，换集/刷新继续沿用
       } else if (state.playKind === 'native') {
-        // 最高档本机解不出来（HEVC/VVC 且未转码）时，直接起播「本机可播的最高分辨率」；
-        // 首选是高清（含服务端转码档），360P 兼容只做最后兜底。默认不因设备降低档位。
+        // 默认档位按设备自适应（手机 720P / 弱机 540P）；最高档本机解不出来时，
+        // 直接起播「本机可播的最高分辨率」，360P 兼容只做最后兜底。
         var top = state.qualityOptions[0];
         var playable = startPlayableOption();
         // 目标档不是「自动」那一路流时要换地址：既包括降到较低的高清档，
@@ -3522,13 +3553,17 @@
           state.hevcFallback = playable.key === 'compat';
           if (playable.key !== 'auto' && top && qualityGate(top).dead && !state.hevcWarned) {
             state.hevcWarned = true;
-            toast('「' + top.label + '」' + qualityGate(top).badge + '，已改用本机可播的最高档「' + playable.label + '」');
+            if (playable.key === 'compat' && /hevc/i.test(String(top.codec || ''))) {
+              toast('当前浏览器无法解码 HEVC，已切换到 360P 兼容；可用 Chrome 或安装系统 HEVC 解码扩展看高清');
+            } else {
+              toast('「' + top.label + '」' + qualityGate(top).badge + '，已改用本机可播的最高档「' + playable.label + '」');
+            }
           }
         }
       }
     }
     if (state.playKind === 'native' && !state.qualityKey) {
-      // 默认就是「自动（最高）」，不按设备降分辨率。
+      // 默认走设备自适应档位（手机 720P / 弱机 540P，桌面高配仍为自动最高）。
       var p0 = startPlayableOption();
       if (p0) { state.qualityKey = p0.key; if (p0.url) url = p0.url; state.hevcFallback = p0.key === 'compat'; }
     }
