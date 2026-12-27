@@ -25,8 +25,25 @@ export function byteRange(value, total) {
 }
 
 // 内置红果分集流：服务端分块解密后按 Range 吐出，浏览器只连本站。
-export function createStreamHandler({ provider, limit = 6, cache = null, log = console.log }) {
+export function createStreamHandler({ provider, limit = 6, cache = null, log = console.log, lightMax = 0 } = {}) {
   let active = 0;
+  // 轻量请求（1 字节探测、256KB 预取预热这类总长 ≤1MB 的短 Range）不占播放槽：
+  // 它们至多读一个 1MB chunk 就结束，不该和真实播放抢同一份 6 槽——尤其是探测
+  // 不该排在「播放占满」的排队窗口后面，被等 10s 误判成服务器繁忙（此前 1 字节
+  // 探测走完整 GET 路径，和播放流同槽排队）。独立小上限防探测风暴，满了直接
+  // 503（轻量请求不排队）。
+  const LIGHT_RANGE_MAX = 1024 * 1024;
+  const envLight = Number(process.env.HONGGUO_LIGHT_MAX);
+  const LIGHT_MAX = lightMax > 0 ? lightMax : (Number.isFinite(envLight) && envLight >= 1 ? Math.floor(envLight) : 16);
+  let lightActive = 0;
+  function lightRangeBytes(rangeHeader) {
+    const m = /^bytes=(\d+)-(\d+)$/.exec(String(rangeHeader || ""));
+    if (!m) return 0;
+    const start = Number(m[1]);
+    const end = Number(m[2]);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return 0;
+    return end - start + 1;
+  }
   // 并发打满时不秒回 503：旧连接的 30-120s drain 宽限尾巴会短暂占满槽位，
   // 此刻「等一下就有」——排队等槽位（等待期只挂 socket、不占 CPU），等不到再 503。
   // 等待上限略低于前端 15s 硬看门狗，保证客户端先拿到明确 503 而不是自己超时。
@@ -214,7 +231,19 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
       return res.end();
     }
     // 并发打满：排队等槽位（旧连接宽限尾巴很快会释放），等不到/队列满才 503（带 Retry-After）。
-    await acquireSlot(req);
+    // 轻量短 Range 走独立计数（见 LIGHT_MAX），不占播放槽、不排队。
+    const isLight = (() => {
+      const size = lightRangeBytes(req.headers.range);
+      return size > 0 && size <= LIGHT_RANGE_MAX;
+    })();
+    let light = false;
+    if (isLight) {
+      if (lightActive >= LIGHT_MAX) throw fail("BUSY", "同时请求数已达上限，请稍后重试");
+      lightActive += 1;
+      light = true;
+    } else {
+      await acquireSlot(req);
+    }
     try {
       // 排队期间客户端已经断开：直接释放槽位，不再打上游取址。
       if (req.destroyed || res.destroyed) return;
@@ -222,15 +251,19 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
       // 放在 VVC 编码校验之前：缓存来自起播时校验过的可播流，命中时不必再向上游查档位编码，
       // 上游限流/超时期间同集重连也能毫秒级从本地恢复。
       if (cache) {
-        const cached = await cache.open(epId, wanted).catch(() => null);
+        let cached = await cache.open(epId, wanted).catch(() => null);
+        // 预热可能由显式档位写入 VVC 缓存实体；命中缓存也不能绕过 VVC 拦截。
+        // 显式档位 → 415；auto/compat → 视为缓存未命中、落到实时取流（服务端选档不会挑
+        // VVC），避免浏览器拿到解不了的 VVC 流（v0.19.9 线上案例：预热 720p 落盘 VVC，
+        // q=auto 直接命中它，连播降级 360P 并多等 8s）。
+        if (cached && !allowVvc && String(cached.codec || "").toLowerCase() === "vvc") {
+          if (wanted === "auto" || wanted === "compat") cached = null;
+          else throw fail(
+            "CODEC_UNSUPPORTED",
+            "该清晰度是 H.266/VVC 编码，浏览器无法解码；需要直取请加 vvc=1"
+          );
+        }
         if (cached && cached.total > 0) {
-          // 预热可能由显式档位写入 VVC 缓存实体；命中缓存也不能绕过 VVC 拦截。
-          if (!allowVvc && wanted !== "auto" && wanted !== "compat" && String(cached.codec || "").toLowerCase() === "vvc") {
-            throw fail(
-              "CODEC_UNSUPPORTED",
-              "该清晰度是 H.266/VVC 编码，浏览器无法解码；需要直取请加 vvc=1"
-            );
-          }
           const range = byteRange(req.headers.range, cached.total);
           if (!range) {
             res.writeHead(416, { "content-range": "bytes */" + cached.total });
@@ -363,7 +396,8 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
       }
       res.end();
     } finally {
-      releaseSlot();
+      if (light) lightActive -= 1;
+      else releaseSlot();
     }
   };
 
@@ -371,5 +405,7 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
   serveStream.dedupe = () => ({ ...DEDUPE });
   // 活跃内置流数量：OTA 安全闸门据此判断能否自动重启（不暴露给前端）。
   serveStream.active = () => active;
+  // 轻量在途数（探测/预取预热）：与播放槽分开计数，供 /api/metrics 观察。
+  serveStream.light = () => lightActive;
   return serveStream;
 }

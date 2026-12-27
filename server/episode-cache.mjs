@@ -95,6 +95,7 @@ export function createEpisodeCache({
     fills: 0,
     failures: 0,
     skipped: 0,
+    skippedVvc: 0,
     expired: 0,
     cleared: 0,
     bytesWritten: 0,
@@ -296,6 +297,16 @@ export function createEpisodeCache({
     let placed = false;
     try {
       const stream = await provider.stream(job.epId, { quality: job.wanted, track: false });
+      // H.266/VVC 任何浏览器都解不了：取到流后立即跳过、不读首块——既不浪费整集解密
+      // CPU，也不把 VVC 实体落盘（落盘后会被 /api/stream 的 auto 路径命中并吐给播放器，
+      // 连播时表现为「等 8s 降到 360P」，v0.19.9 线上案例）。
+      if (String(stream.codec || "").toLowerCase() === "vvc") {
+        metrics.skippedVvc += 1;
+        logger(JSON.stringify({ event: "episode_cache_skipped_vvc", epId: job.epId, wanted: job.wanted, reason: job.reason || "prewarm" }));
+        const skip = new Error("H.266/VVC 编码，跳过缓存写入");
+        skip.code = "VVC_SKIP";
+        throw skip;
+      }
       const total = Number(stream.total) || 0;
       if (!total) throw new Error("上游没有返回分集长度");
       if (total > maxFileBytes) throw new Error("分集超过缓存单文件上限（" + maxFileBytes + " 字节）");
@@ -369,14 +380,17 @@ export function createEpisodeCache({
       // meta 写入失败等落盘后异常：不要把无 meta 的孤儿文件留在目录里占 LRU。
       if (placed && file) await fsp.rm(file, { force: true }).catch(() => {});
       if (placed && metaFile) await fsp.rm(metaFile, { force: true }).catch(() => {});
-      metrics.failures += 1;
-      metrics.lastError = String((error && error.message) || error).slice(0, 300);
-      failLog("episode-cache", {
-        event: "episode_cache_failed",
-        epId: job.epId,
-        quality: job.wanted,
-        message: metrics.lastError,
-      });
+      // VVC 跳过是正常决策（浏览器解不了，不值得落盘），不是失败：不计 failures、不发失败日志。
+      if (!(error && error.code === "VVC_SKIP")) {
+        metrics.failures += 1;
+        metrics.lastError = String((error && error.message) || error).slice(0, 300);
+        failLog("episode-cache", {
+          event: "episode_cache_failed",
+          epId: job.epId,
+          quality: job.wanted,
+          message: metrics.lastError,
+        });
+      }
       throw error;
     }
   }

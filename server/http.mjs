@@ -877,6 +877,8 @@ export function createServer({ provider, sources, catalog, users = null, monitor
   });
   // 供 OTA 安全闸门判断「现在能不能自动重启」：有活跃解密流就不动。
   if (typeof serveStream.active === "function") server.activeStreams = serveStream.active;
+  // 轻量在途数（探测/预取预热，不占播放槽）：/api/metrics 观察。
+  if (typeof serveStream.light === "function") server.lightStreams = serveStream.light;
   // 供 OTA 安全闸门统计「有没有下载任务在跑」。
   if (downloads) server.downloads = downloads;
   return server;

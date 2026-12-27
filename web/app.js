@@ -3483,6 +3483,13 @@
 
   function openPlayer(url, type, startAt, auto, qualityInfo, playMeta) {
     var v = $('video');
+    // 档位延续：记录上一集实际播放的档位（下面 state 会被整体重置）。同一部剧同一线路的
+    // 下一集优先复用它，不必每集都从最高档重新选/探测；用户手动选过的档走 ?quality=
+    // 参数延续（qUserChose 区分），不经过这条路。
+    var prevKey = state.qualityKey || '';
+    var prevDrama = dramaKey();
+    var prevLine = state.line || 0;
+    var prevWasUserChosen = state.qUserChose === true;
     state.directFallback = null;
     // 直连优先：服务端在 direct=1 时返回上游直链 + proxyUrl。HTTPS 页面不能直连 HTTP 源
     // （混合内容会被浏览器直接拦掉），这种源一开始就走代理，避免先黑屏再回退。
@@ -3542,23 +3549,42 @@
         state.hevcFallback = wantOpt.key === 'compat';
         state.qUserChose = true;   // 是用户当初手选/分享链接带过来的档位，换集/刷新继续沿用
       } else if (state.playKind === 'native') {
-        // 默认档位按设备自适应（手机 720P / 弱机 540P）；最高档本机解不出来时，
-        // 直接起播「本机可播的最高分辨率」，360P 兼容只做最后兜底。
-        var top = state.qualityOptions[0];
-        var playable = startPlayableOption();
-        // 目标档不是「自动」那一路流时要换地址：既包括降到较低的高清档，
-        // 也包括最高档本身是 VVC——这时「自动」给的是服务端转码清单，必须用它的地址。
-        if (playable && playable.url && (playable.key !== 'auto' || playable.hls)) {
-          url = playable.url;
-          state.qualityKey = playable.key;
-          state.hevcFallback = playable.key === 'compat';
-          if (playable.key !== 'auto' && top && qualityGate(top).dead && !state.hevcWarned) {
-            state.hevcWarned = true;
-            if (playable.key === 'compat' && /hevc/i.test(String(top.codec || ''))) {
-              toast('当前浏览器无法解码 HEVC，已切换到 360P 兼容；可用 Chrome 或安装系统 HEVC 解码扩展看高清');
-            } else {
-              toast('「' + top.label + '」' + qualityGate(top).badge + '，已改用本机可播的最高档「' + playable.label + '」');
+        // 档位延续（用户没手选档时）：同剧同线路的上一集实际播过某档，这一集优先还用该档；
+        // 只有该档不在本集档位清单里、或本机不可播时，才回落到设备自适应默认档。
+        // compat 不参与延续：它是上一集失败后的兜底，不是用户意图（用户手选 compat 走 ?quality=）。
+        var cont = null;
+        if (prevKey && !prevWasUserChosen && prevKey !== 'compat' &&
+            prevDrama === dramaKey() && prevLine === (state.line || 0)) {
+          var contOpt = optionByKey(prevKey);
+          if (contOpt && contOpt.url && !qualityGate(contOpt).dead) cont = contOpt;
+        }
+        if (cont) {
+          url = cont.url;
+          state.qualityKey = cont.key;
+        } else {
+          // 默认档位按设备自适应（手机 720P / 弱机 540P）；最高档本机解不出来时，
+          // 直接起播「本机可播的最高分辨率」，360P 兼容只做最后兜底。
+          var top = state.qualityOptions[0];
+          var playable = startPlayableOption();
+          // 目标档不是「自动」那一路流时要换地址：既包括降到较低的高清档，
+          // 也包括最高档本身是 VVC——这时「自动」给的是服务端转码清单，必须用它的地址。
+          if (playable && playable.url && (playable.key !== 'auto' || playable.hls)) {
+            url = playable.url;
+            state.qualityKey = playable.key;
+            state.hevcFallback = playable.key === 'compat';
+            if (playable.key !== 'auto' && top && qualityGate(top).dead && !state.hevcWarned) {
+              state.hevcWarned = true;
+              if (playable.key === 'compat' && /hevc/i.test(String(top.codec || ''))) {
+                toast('当前浏览器无法解码 HEVC，已切换到 360P 兼容；可用 Chrome 或安装系统 HEVC 解码扩展看高清');
+              } else {
+                toast('「' + top.label + '」' + qualityGate(top).badge + '，已改用本机可播的最高档「' + playable.label + '」');
+              }
             }
+          } else if (playable && playable.key === 'auto') {
+            // 默认选中的是「自动」那一路流：把它记成本集实际档位，
+            // 作为下一集档位延续和 prewarm 预热档位的依据（否则 qualityKey 为空，
+            // 下一集又从头选一遍）。
+            state.qualityKey = 'auto';
           }
         }
       }

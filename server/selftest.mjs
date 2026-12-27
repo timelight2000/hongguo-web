@@ -831,6 +831,41 @@ section("episode-cache（解密后落盘 + Range）");
     eq(await cache.open(ep1, "720p"), null, "被淘汰的集不再命中");
     eq(await cache.clear() > 0, true, "clear 删除缓存文件");
     eq(cache.stats().entries, 0, "clear 后条目归零");
+    // v0.19.9：VVC 流不落盘——浏览器解不了，落盘只会被 auto 路径命中后吐给播放器。
+    const vvcProvider = {
+      async stream() {
+        return {
+          total: 64,
+          quality: "720p",
+          codec: "vvc",
+          channel: "test",
+          async chunk() { throw new Error("VVC 预热不应读取任何数据块"); },
+        };
+      },
+    };
+    const vvcLogs = [];
+    const vvcCache = createEpisodeCache({
+      provider: vvcProvider,
+      dir,
+      maxFiles: 4,
+      maxBytes: 1024 * 1024,
+      maxFileBytes: 1024 * 1024,
+      ttlMs: 60 * 60 * 1000,
+      logger: (line) => vvcLogs.push(line),
+    });
+    const epVvc = "v1_" + "c".repeat(24);
+    let vvcError = null;
+    try {
+      await vvcCache.prewarm(epVvc, "720p");
+    } catch (error) {
+      vvcError = error;
+    }
+    eq(vvcError && vvcError.code, "VVC_SKIP", "VVC 预热：明确跳过原因");
+    eq(vvcCache.stats().fills, 0, "VVC 预热：不落盘、不计 fill");
+    eq(vvcCache.stats().failures, 0, "VVC 跳过：不计失败");
+    eq(vvcCache.stats().skippedVvc, 1, "VVC 跳过：计数留痕");
+    eq(await vvcCache.open(epVvc, "auto"), null, "VVC 预热：无实体，auto 路径不会命中");
+    eq(vvcLogs.some((l) => l.includes("episode_cache_skipped_vvc")), true, "VVC 跳过：日志留痕");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -997,6 +1032,127 @@ section("stream（同集重连复用 / 缓存优先于编码查询）");
       eq(state.status, 0, "缓存命中：VVC 拦截发生在写响应头之前");
     }
     eq(qualityCalls, 0, "缓存命中：VVC 判定读取缓存登记编码，不打上游 quality");
+    {
+      const { res, state } = makeRes();
+      const done = new Promise((resolve) => res.once("finish", resolve));
+      await serveCache(reqFor("bytes=8-15"), res, "930001", "1080p", true);
+      await done;
+      eq(state.status, 206, "vvc=1 直取：VVC 缓存实体正常吐出");
+      eq(state.headers["x-episode-cache"], "hit", "vvc=1 直取：缓存命中保留");
+    }
+  }
+
+  {
+    // v0.19.9：显式档位预热落盘的 VVC 实体不能以 q=auto 吐给浏览器——
+    // 视为缓存未命中，落到实时取流（服务端选档不会挑 VVC）。
+    let liveCalls = 0;
+    const vvcCache = {
+      async open() {
+        return {
+          total: body.length,
+          quality: "720p",
+          codec: "vvc",
+          createReadStream() { throw new Error("VVC 缓存实体不应被读取"); },
+        };
+      },
+    };
+    const providerVvcAuto = {
+      async quality() { return { tiers: [] }; },
+      async stream() {
+        liveCalls += 1;
+        return {
+          total: body.length,
+          quality: "1080p",
+          codec: "hevc",
+          async chunk(start, end) { return body.subarray(start, end + 1); },
+        };
+      },
+    };
+    const serveVvcAuto = createStreamHandler({ provider: providerVvcAuto, cache: vvcCache, log: () => {} });
+    const { res, state } = makeRes();
+    const done = new Promise((resolve) => res.once("finish", resolve));
+    await serveVvcAuto(reqFor("bytes=8-8"), res, "930002", "auto");
+    await done;
+    eq(state.status, 206, "auto：VVC 缓存实体视为未命中，实时取流仍 206");
+    eq(state.headers["x-episode-cache"], undefined, "auto：VVC 缓存实体不返回 hit 头");
+    eq(state.headers["x-stream-codec"], "hevc", "auto：吐出的是实时选中的 HEVC，不是 VVC");
+    eq(Buffer.concat(state.chunks).equals(body.subarray(8, 9)), true, "auto：实时取流数据一致");
+    eq(liveCalls, 1, "auto：VVC 缓存未命中触发一次实时取址");
+  }
+
+  {
+    // v0.19.9：轻量短 Range（总长 ≤1MB）不占播放槽：播放槽打满时 1 字节探测立即放行；
+    // 轻量在途数打满（lightMax）直接 503 BUSY（不排队）；释放后两类计数都不泄漏。
+    const makeHoldRes = () => {
+      // highWaterMark=0 让 write 永远返回 false；不回调 cb，服务端停在 drain 等待里占住计数。
+      const res = new Writable({ highWaterMark: 0, write() {} });
+      res.writeHead = () => {};
+      return res;
+    };
+    const serveSlots = createStreamHandler({ provider, cache: null, limit: 2, log: () => {} });
+    const holds = [];
+    for (let i = 0; i < 2; i += 1) {
+      const res = makeHoldRes();
+      holds.push(res);
+      // 开口 Range（bytes=16-）是播放流形态：占播放槽，且不触发首块 MP4 校验（start≠0）。
+      void serveSlots(reqFor("bytes=16-"), res, "930003", "compat");
+    }
+    await new Promise((r) => setImmediate(r));
+    eq(serveSlots.active(), 2, "两条播放流占满 limit=2 播放槽");
+    {
+      const { res, state } = makeRes();
+      const done = new Promise((resolve) => res.once("finish", resolve));
+      await serveSlots(reqFor("bytes=8-8"), res, "930003", "compat");
+      await done;
+      eq(state.status, 206, "播放槽满：1 字节探测（轻量）立即 206，不排队等槽");
+      eq(Buffer.concat(state.chunks).equals(body.subarray(8, 9)), true, "轻量探测：数据一致");
+    }
+    {
+      const { res, state } = makeRes();
+      const queued = serveSlots(reqFor("bytes=8-"), res, "930003", "compat");
+      await new Promise((r) => setImmediate(r));
+      eq(state.status, 0, "播放槽满：全量播放请求仍在排队（不立即响应）");
+      // 模拟客户端断开释放一条 holder：槽位让给队首，排队的播放请求继续。
+      holds[0].emit("close");
+      await queued;
+      eq(state.status, 206, "槽位释放：排队的播放请求拿到槽位并完成");
+    }
+    holds[1].emit("close");
+    await new Promise((r) => setImmediate(r));
+    eq(serveSlots.active(), 0, "全部释放后播放槽计数归零（轻量请求不泄漏计数）");
+    eq(serveSlots.light(), 0, "轻量计数归零");
+  }
+
+  {
+    // 轻量在途数上限（lightMax）：满了直接 503 BUSY、不排队，也不占播放槽。
+    const makeHoldRes = () => {
+      const res = new Writable({ highWaterMark: 0, write() {} });
+      res.writeHead = () => {};
+      return res;
+    };
+    const serveLight = createStreamHandler({ provider, cache: null, limit: 2, lightMax: 2, log: () => {} });
+    const lightHolds = [];
+    for (let i = 0; i < 2; i += 1) {
+      const res = makeHoldRes();
+      lightHolds.push(res);
+      void serveLight(reqFor("bytes=" + (8 + i) + "-" + (8 + i)), res, "930004", "compat");
+    }
+    await new Promise((r) => setImmediate(r));
+    eq(serveLight.light(), 2, "轻量在途计数=2");
+    eq(serveLight.active(), 0, "轻量请求不占播放槽");
+    {
+      const { res } = makeRes();
+      let error = null;
+      try {
+        await serveLight(reqFor("bytes=10-10"), res, "930004", "compat");
+      } catch (caught) {
+        error = caught;
+      }
+      eq(error && error.code, "BUSY", "轻量在途满（lightMax）：503 BUSY，不排队");
+    }
+    lightHolds.forEach((h) => h.emit("close"));
+    await new Promise((r) => setImmediate(r));
+    eq(serveLight.light(), 0, "轻量释放后计数归零");
   }
 }
 
