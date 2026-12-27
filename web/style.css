@@ -265,11 +265,13 @@ html.player-open,html.player-open body{overflow:hidden;overscroll-behavior:none}
 .p-rateopt.active{color:#ffd3de;border-color:rgba(255,77,109,.5);background:rgba(255,77,109,.16);font-weight:700}
 .player-inner.ui-idle .p-ui{opacity:0;pointer-events:none}
 .player-inner.ui-idle .p-top,.player-inner.ui-idle .p-bottom{pointer-events:none}
-/* v0.19.10：淡出态下条内按钮仍保持可命中。手机 touchstart 时若手指底下是 video
+/* v0.19.10：淡出态下底栏按钮仍保持可命中。手机 touchstart 时若手指底下是 video
    （按钮 pointer-events:none），唤条后 touchend 目标变成按钮，两次命中不一致，
    浏览器直接丢弃合成 click → 淡出后点档位按钮「没反应」（第一下只是唤条）。
-   按钮常可命中后 touchstart 即落在按钮上，一下点中=唤条+执行按钮动作。 */
-.player-inner.ui-idle .p-top button,.player-inner.ui-idle .p-bottom button{pointer-events:auto}
+   按钮常可命中后 touchstart 即落在按钮上，一下点中=唤条+执行按钮动作。
+   v0.19.11：只保留 .p-bottom——顶栏唯一按钮是「关闭播放器」，做成幽灵按钮会让
+   淡出后误点右上角直接关掉播放器（自检发现，收益为零纯风险）。 */
+.player-inner.ui-idle .p-bottom button{pointer-events:auto}
 .player-inner.ui-idle{cursor:none}
 /* 常显进度小面板：控制条淡出后仍能看到当前时间 / 总时长 / 集数 / 播放状态 */
 .p-hud{position:absolute;right:12px;bottom:12px;z-index:3;display:flex;align-items:center;gap:8px;
