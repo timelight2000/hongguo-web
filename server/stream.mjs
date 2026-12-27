@@ -27,6 +27,53 @@ export function byteRange(value, total) {
 // 内置红果分集流：服务端分块解密后按 Range 吐出，浏览器只连本站。
 export function createStreamHandler({ provider, limit = 6, cache = null, log = console.log }) {
   let active = 0;
+  // 并发打满时不秒回 503：旧连接的 30-120s drain 宽限尾巴会短暂占满槽位，
+  // 此刻「等一下就有」——排队等槽位（等待期只挂 socket、不占 CPU），等不到再 503。
+  // 等待上限略低于前端 15s 硬看门狗，保证客户端先拿到明确 503 而不是自己超时。
+  const SLOT_WAIT_MS = 10000;
+  const WAITERS_MAX = 4;
+  const waiters = [];
+  function busyError() {
+    return fail("BUSY", "同时播放数已达上限（" + limit + "），请稍后重试");
+  }
+  function acquireSlot(req) {
+    if (active < limit) {
+      active += 1;
+      return Promise.resolve();
+    }
+    if (waiters.length >= WAITERS_MAX) return Promise.reject(busyError());
+    return new Promise((resolve, reject) => {
+      const entry = { resolve, reject, timer: null };
+      const remove = () => {
+        const at = waiters.indexOf(entry);
+        if (at !== -1) waiters.splice(at, 1);
+      };
+      entry.timer = setTimeout(() => {
+        remove();
+        reject(busyError());
+      }, SLOT_WAIT_MS);
+      if (entry.timer.unref) entry.timer.unref();
+      waiters.push(entry);
+      // 排队期间客户端放弃（探测超时/用户离开）：让出队列位置，不白占。
+      if (req && typeof req.on === "function") {
+        req.on("close", () => {
+          remove();
+          if (entry.timer) clearTimeout(entry.timer);
+          reject(busyError());
+        });
+      }
+    });
+  }
+  function releaseSlot() {
+    active -= 1;
+    // 槽位让给队首：active-- 后立刻 active++ 净零，队列持续推进，少制造 503。
+    const next = waiters.shift();
+    if (next) {
+      if (next.timer) clearTimeout(next.timer);
+      active += 1;
+      next.resolve();
+    }
+  }
   // 首块结构异常通常是整批节点/签名一起失效，按 epId 节流后每个剧集每 30s 只留一行。
   const warnLog = createLogThrottle({ intervalMs: 30000, logger: (line) => log(line) });
   // 取址结果（含首块解密所需的 key/prepared）按 epId+档位复用：一集被多人同时点开时，
@@ -166,10 +213,11 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
       });
       return res.end();
     }
-    if (active >= limit) throw fail("BUSY", "同时播放数已达上限（" + limit + "），请稍后重试");
-
-    active++;
+    // 并发打满：排队等槽位（旧连接宽限尾巴很快会释放），等不到/队列满才 503（带 Retry-After）。
+    await acquireSlot(req);
     try {
+      // 排队期间客户端已经断开：直接释放槽位，不再打上游取址。
+      if (req.destroyed || res.destroyed) return;
       // 解密缓存命中：文件已经是完整 MP4，直接按 Range 从磁盘吐，不再逐块解密/打上游。
       // 放在 VVC 编码校验之前：缓存来自起播时校验过的可播流，命中时不必再向上游查档位编码，
       // 上游限流/超时期间同集重连也能毫秒级从本地恢复。
@@ -315,7 +363,7 @@ export function createStreamHandler({ provider, limit = 6, cache = null, log = c
       }
       res.end();
     } finally {
-      active--;
+      releaseSlot();
     }
   };
 

@@ -6,7 +6,7 @@
   var state = {
     sources: [], source: '', classes: [], items: [], page: 1, hasMore: false,
     mode: 'home', tid: '', q: '', detail: null, line: 0, epIdx: 0, viewSource: '',
-    hls: null, hlsMode: false, hlsLive: false, busyRetries: 0, histKey: null, lastSave: 0, pendingSeek: 0, pendingSeekEp: '', mediaReadyEp: '', srcEpKey: '', buffering: false, epSwitching: false,
+    hls: null, hlsMode: false, hlsLive: false, busyRetries: 0, serverBusyRetries: 0, histKey: null, lastSave: 0, pendingSeek: 0, pendingSeekEp: '', mediaReadyEp: '', srcEpKey: '', buffering: false, epSwitching: false,
     pendingResume: null, pendingPlay: null,
     // 系统设置 / 轻量热更新：只保存当前状态，轮询句柄在打开设置页时创建
     ota: { status: null, hint: null, hintAt: 0, timer: null, busy: false, returnView: 'home' },
@@ -3520,6 +3520,7 @@
     state.hlsMode = false;
     state.hlsLive = false;
     state.busyRetries = 0;
+    state.serverBusyRetries = 0;
     // 静默卡死看门狗归零：上一集的卡死计时/恢复次数不能带到新一集
     state.lastMovePos = 0;
     state.lastMoveAt = Date.now();
@@ -3907,10 +3908,11 @@
     return (opt && opt.codec) || '';
   }
   // 用 1 字节 Range 探一次真地址，只为拿 HTTP 状态（服务端只解这一小块，代价很小）。
-  function probeStream(url) {
+  // timeoutMs 可选：并发打满时服务端会排队等槽位，需要给它排队的时长（默认 4s 只够常规诊断）。
+  function probeStream(url, timeoutMs) {
     if (!url) return Promise.resolve({ ok: false, status: 0 });
     var ctrl = window.AbortController ? new AbortController() : null;
-    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 4000) : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs || 4000) : null;
     return fetch(url, { headers: { Range: 'bytes=0-1' }, cache: 'no-store', signal: ctrl ? ctrl.signal : undefined })
       .then(function (r) {
         var status = r.status;
@@ -3925,6 +3927,7 @@
   }
   function classifyPlayback(v, probe) {
     if (probe && probe.status === 415) return 'bvc2'; // 服务端明确说「这个编码浏览器解不了」
+    if (probe && probe.status === 503) return 'busy';  // 服务端并发播放数打满：不是源故障、不是编码问题
     if (probe && !probe.ok) return 'no-source';
     if (!v) return 'playable';
     if (v.videoWidth > 0) return 'playable';
@@ -3936,6 +3939,7 @@
     },
     bvc2: function () { return '当前设备不支持该视频编码（H.266/VVC），重试同一档没有意义，请切到 360P 兼容线路或换源。'; },
     hevc: function () { return '当前设备解不了这一档画面（常见于 HEVC 有声音无画面），请切到 360P 兼容线路或换源。'; },
+    busy: function () { return '服务器繁忙（同时播放数已达上限），不是源故障：稍等片刻点「重试」即可，无需换清晰度或换源。'; },
     playable: function () { return '播放异常，但视频地址本身可用，可重试或换一集。'; },
   };
   // 阶梯（同档重试 → 降档）都走完仍失败时调用：先探地址，再按分类给具体话术。
@@ -3945,7 +3949,9 @@
       var kind = classifyPlayback(v, probe);
       if (kind === 'playable') { showPlayerError(fallbackMsg || DIAG_TEXT.playable(probe), 'playable'); return; }
       showPlayerError(DIAG_TEXT[kind](probe), kind);
-      toast(kind === 'no-source' ? '内容源暂时不可用' : '当前设备解不了该编码，建议切 360P 兼容');
+      if (kind === 'no-source') toast('内容源暂时不可用');
+      else if (kind === 'busy') toast('服务器繁忙，稍后重试');
+      else toast('当前设备解不了该编码，建议切 360P 兼容');
     });
   }
   // 有音无画的兜底检查：loadeddata +400ms、loadedmetadata +1200ms 各查一次，仍没画面就提示换档。
@@ -3961,6 +3967,58 @@
       showPlayerError(DIAG_TEXT[kind](null), kind);
     }, delay);
     diagTimers.push(id);
+  }
+
+  // ---- 网络类错误的分流：503 = 服务器并发打满，不是源故障/编码问题 ----
+  // video 元素的 error 只带 4 值 MediaError，拿不到 HTTP 状态：code 2 先探一次真地址。
+  // 并发上限与档位无关，降档没有意义——旧实现把 503 当「源挂了」走完同档重试+降档阶梯，
+  // 每一步还多开一条连接挤占槽位，用户「怎么重试都是 503」，只有退出重进（释放本机连接）才好。
+  function handleMediaError(err) {
+    var v = $('video');
+    var label = mediaErrLabel(err.code);
+    if (err.code === 2) {
+      var url = v.currentSrc || v.getAttribute('src') || '';
+      var token = state.playToken;
+      // 探测要等过服务端的排队窗口（10s）才拿得到 503，这里给 12s。
+      probeStream(url, 12000).then(function (probe) {
+        if (token !== state.playToken) return; // 播放上下文已变（换集/退出），交给新链路
+        if (probe.status === 503) { retryServerBusy(label); return; }
+        runErrorLadder(err, label);
+      });
+      return;
+    }
+    runErrorLadder(err, label);
+  }
+
+  // 播放失败三级阶梯：同档重试一次 → 回退 360P 兼容线路一次 → 给出具体原因。
+  function runErrorLadder(err, label) {
+    // 第一级：刚起播/刚切档 10 秒内失败，先原样重载一次同档（一次性标志，避免失败循环）。
+    if (!state.switchRetried && Date.now() - state.switchAt < 10000 && replaySameSource(label)) return;
+    // 第二级：先降到「本机可播的下一档高清」，都不可播才回退 360P 兼容（整段播放有次数上限）。
+    if (!state.hevcFallback && autoFallbackOnce(label)) return;
+    // 第三级：阶梯走完还失败，探一次真地址再给结论——「源挂了」和「设备解不了」要分开说，
+    // 否则用户对着编码问题一直点重试，或者对着源故障去切清晰度。
+    var v = $('video');
+    var msg = '播放失败：' + label + '，可尝试切换数据源或换一集';
+    diagnoseAndReport(v, msg);
+    toast(msg);
+  }
+
+  // 503 繁忙自动重试：隔 4/8/12s 同档重试最多 3 次，不消耗同档重试/降档机会。
+  // 服务端并发槽位会随旧连接宽限尾巴释放，重试间隔跨过窗口就能恢复。
+  function retryServerBusy(label) {
+    state.serverBusyRetries = (state.serverBusyRetries || 0) + 1;
+    if (state.serverBusyRetries > 3) {
+      showPlayerError('服务器繁忙（同时播放数已达上限），自动重试也未成功，请稍等片刻再点「重试」。');
+      return;
+    }
+    showPlayerError('服务器繁忙（同时播放数已达上限），即将自动重试（' + state.serverBusyRetries + '/3）…');
+    var n = state.serverBusyRetries;
+    setTimeout(function () {
+      if ($('player').classList.contains('hidden')) return;
+      if (state.serverBusyRetries !== n) return; // 已恢复（归零）或新一轮繁忙已接手，别重复开流
+      retryPlayback();
+    }, n * 4000);
   }
 
   // ---- 新版播放器控制层（标题 / 进度 / 音量 / 倍速菜单 / 选集抽屉） ----
@@ -4323,16 +4381,7 @@
       if (state.directFallback && !state.directFallback.tried) {
         if (fallbackToProxy()) return;
       }
-      var label = mediaErrLabel(err.code);
-      // 第一级：刚起播/刚切档 10 秒内失败，先原样重载一次同档（一次性标志，避免失败循环）。
-      if (!state.switchRetried && Date.now() - state.switchAt < 10000 && replaySameSource(label)) return;
-      // 第二级：先降到「本机可播的下一档高清」，都不可播才回退 360P 兼容（整段播放有次数上限）。
-      if (!state.hevcFallback && autoFallbackOnce(label)) return;
-      // 第三级：阶梯走完还失败，探一次真地址再给结论——「源挂了」和「设备解不了」要分开说，
-      // 否则用户对着编码问题一直点重试，或者对着源故障去切清晰度。
-      var msg = '播放失败：' + label + '，可尝试切换数据源或换一集';
-      diagnoseAndReport(v, msg);
-      toast(msg);
+      handleMediaError(err);
     });
     // 全屏浮层靠这些事件唤出；手机触发不了 mousemove，必须绑 touchstart/pointerdown。
     var fsEl = fsBox();
@@ -4364,7 +4413,7 @@
     v.addEventListener('loadedmetadata', syncStageAspect);
     v.addEventListener('loadeddata', syncStageAspect);
     v.addEventListener('canplay', function () { state.buffering = false; hidePlayerLoading(); updateHud(); });
-    v.addEventListener('playing', function () { state.buffering = false; hidePlayerLoading(); syncPlayUi(); updateHud(); });
+    v.addEventListener('playing', function () { state.buffering = false; state.serverBusyRetries = 0; hidePlayerLoading(); syncPlayUi(); updateHud(); });
     v.addEventListener('waiting', function () { state.buffering = true; showPlayerLoading('正在缓冲…'); updateHud(); });
     v.addEventListener('stalled', function () { state.buffering = true; showPlayerLoading('正在缓冲…'); updateHud(); });
     v.addEventListener('play', function () { syncPlayUi(); var box = fsBox(); if (box) box.classList.remove('ui-sticky'); showPlayerUi(); });
