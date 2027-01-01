@@ -400,6 +400,8 @@ html.player-open,html.player-open body{overflow:hidden;overscroll-behavior:none}
 .player-inner:fullscreen .p-backdrop{display:none}
 .player-inner:fullscreen .p-stage{width:100%;height:100%;max-height:none;aspect-ratio:auto;border-radius:0;box-shadow:none}
 .player-inner:fullscreen .phint{display:none}
+/* 全屏时右下角「第N集 / 时间 / 播放中」小胶囊一并隐藏：沉浸观看无需状态文字 */
+.player-inner:fullscreen .p-hud{display:none}
 .p-drawer{position:absolute;top:0;right:0;bottom:0;z-index:8;display:none;flex-direction:column;width:min(368px,86%);
   background:rgba(13,16,24,.94);backdrop-filter:blur(20px);border-left:1px solid rgba(255,255,255,.1);pointer-events:auto}
 .p-drawer.open{display:flex}
