@@ -4420,6 +4420,16 @@
     document.addEventListener('keydown', onPlayerKey);
     document.addEventListener('fullscreenchange', syncFullBtn);
     document.addEventListener('webkitfullscreenchange', syncFullBtn);
+    // v0.19.12：用户要求页面不随重力旋转。全屏内尝试锁竖屏——Android Chrome 的
+    // screen.orientation.lock 只在全屏中被允许；桌面/iOS 无此 API，失败一律静默。
+    // 「加到桌面」(standalone) 方式由 manifest.webmanifest 的 orientation:portrait 锁定。
+    document.addEventListener('fullscreenchange', function () {
+      if (!isFullscreen()) return;
+      try {
+        var so = screen.orientation;
+        if (so && so.lock) so.lock('portrait').catch(function () {});
+      } catch (e) {}
+    });
     // iOS 原生视频全屏没有 fullscreenchange，只能靠这组 webkit 事件同步按钮与 state
     v.addEventListener('webkitbeginfullscreen', function () { state.iosFs = true; syncFullBtn(); });
     v.addEventListener('webkitendfullscreen', function () { state.iosFs = false; syncFullBtn(); });
