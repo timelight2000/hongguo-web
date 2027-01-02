@@ -2501,6 +2501,9 @@
     var d = state.detail; if (!d) return;
     var line = d.lines[lineIdx]; if (!line) return;
     var ep = line.episodes[epIdx]; if (!ep) return;
+    // v0.19.14：触屏设备默认全屏播放——借「点选剧集」手势的 transient activation 窗口直接进全屏；
+    // 取址慢导致窗口过期被拒时不打扰用户，兜底为点播放器第一下再进全屏（一次性）。桌面不受影响。
+    if (!autoNext && !recovering) autoFullscreenMobile();
     // 新的一集/重试开始：上一集还在途的预取与预热不再属于当前播放目标。
     stopPrefetch();
     // 换集期间先锁住自动连播：旧 video 还停在片尾，/api/play 尚未回来时它的
@@ -3108,6 +3111,42 @@
     } else {
       toast('当前浏览器不支持全屏');
     }
+  }
+  // ---- v0.19.14 默认全屏播放（仅触屏）----
+  // 不经过 toggleFullscreen：那条路径被拒会 toast「全屏被浏览器拒绝」，静默场景太吵。
+  function tryRequestFullscreen() {
+    var box = document.querySelector('.player-inner') || $('player');
+    var v = $('video');
+    var req = box.requestFullscreen || box.webkitRequestFullscreen;
+    if (req) {
+      try {
+        var p = req.call(box);
+        return (p && p.then) ? p : Promise.resolve();
+      } catch (e) { return Promise.reject(e); }
+    }
+    if (v && v.webkitEnterFullscreen) {
+      try { v.webkitEnterFullscreen(); state.iosFs = !!v.webkitDisplayingFullscreen; return Promise.resolve(); } catch (e) { return Promise.reject(e); }
+    }
+    return Promise.reject(new Error('no-fullscreen-api'));
+  }
+  var fsTouchArmed = false;
+  function armFullscreenFirstTouch() {
+    if (fsTouchArmed) return;
+    fsTouchArmed = true;
+    var box = document.querySelector('.player-inner') || $('player');
+    if (!box) return;
+    // 一次性：手势窗口过期被拒后，用户点播放器第一下补进全屏；此后不再干预。
+    box.addEventListener('touchend', function h() {
+      box.removeEventListener('touchend', h);
+      if (isFullscreen()) return;
+      try { tryRequestFullscreen().catch(function () {}); } catch (e) {}
+    }, { passive: true });
+  }
+  function autoFullscreenMobile() {
+    if (!('ontouchstart' in window)) return;
+    if (typeof window.matchMedia === 'function' && !window.matchMedia('(pointer: coarse)').matches) return;
+    if (isFullscreen()) return;
+    try { tryRequestFullscreen().catch(armFullscreenFirstTouch); } catch (e) { armFullscreenFirstTouch(); }
   }
   // 播放器控制层自动淡出：播放中 2.6 秒无操作就收起，暂停 / 打开菜单 / 选集面板时保持显示。
   // 以前只在全屏生效，普通窗口里控制条常驻反而压缩画面；现在全尺寸统一。
@@ -4420,6 +4459,16 @@
     document.addEventListener('keydown', onPlayerKey);
     document.addEventListener('fullscreenchange', syncFullBtn);
     document.addEventListener('webkitfullscreenchange', syncFullBtn);
+    // v0.19.14（恢复 0.19.12 已实机验证的最小改动）：全屏内锁竖屏，Kiwi/Android Chrome 的
+    // screen.orientation.lock 仅全屏中被允许；桌面/iOS 无此 API，失败一律静默。
+    // 「添加到桌面」快捷方式整页锁向由 manifest 的 orientation:portrait 负责。
+    document.addEventListener('fullscreenchange', function () {
+      if (!isFullscreen()) return;
+      try {
+        var so = screen.orientation;
+        if (so && so.lock) so.lock('portrait').catch(function () {});
+      } catch (e) {}
+    });
     // iOS 原生视频全屏没有 fullscreenchange，只能靠这组 webkit 事件同步按钮与 state
     v.addEventListener('webkitbeginfullscreen', function () { state.iosFs = true; syncFullBtn(); });
     v.addEventListener('webkitendfullscreen', function () { state.iosFs = false; syncFullBtn(); });
