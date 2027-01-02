@@ -4459,14 +4459,22 @@
     document.addEventListener('keydown', onPlayerKey);
     document.addEventListener('fullscreenchange', syncFullBtn);
     document.addEventListener('webkitfullscreenchange', syncFullBtn);
-    // v0.19.14（恢复 0.19.12 已实机验证的最小改动）：全屏内锁竖屏，Kiwi/Android Chrome 的
-    // screen.orientation.lock 仅全屏中被允许；桌面/iOS 无此 API，失败一律静默。
-    // 「添加到桌面」快捷方式整页锁向由 manifest 的 orientation:portrait 负责。
+    // v0.19.15：全屏内不跟随系统旋转——锁到「进入全屏那一刻」的实测方向：
+    // 竖着进全屏保持竖、横着进保持横，中途转动手机不跟（lock 到具体 primary/secondary
+    // 值还能禁止 180° 倒屏）。Kiwi/Android Chrome 的 screen.orientation.lock 仅全屏中
+    // 被允许；桌面/iOS 无此 API，失败一律静默。「添加到桌面」整页锁向由 manifest 负责。
     document.addEventListener('fullscreenchange', function () {
       if (!isFullscreen()) return;
       try {
         var so = screen.orientation;
-        if (so && so.lock) so.lock('portrait').catch(function () {});
+        if (!so || !so.lock) return;
+        var t = so.type || '';
+        // 'any'/'natural'/未知值不能作为锁向参数：按当前横竖退到 portrait / landscape
+        if (t !== 'portrait-primary' && t !== 'portrait-secondary' &&
+            t !== 'landscape-primary' && t !== 'landscape-secondary') {
+          t = (window.matchMedia && window.matchMedia('(orientation: landscape)').matches) ? 'landscape' : 'portrait';
+        }
+        so.lock(t).catch(function () {});
       } catch (e) {}
     });
     // iOS 原生视频全屏没有 fullscreenchange，只能靠这组 webkit 事件同步按钮与 state
